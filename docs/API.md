@@ -10,13 +10,23 @@ Creates a new AvesClient instance and establishes internal event wiring between 
 
 | Property | Type | Default | Description |
 |---|---|---|---|
-| `signalingUrl` | `string` | _(required)_ | WebSocket URL of the aves-node signaling server (e.g. `ws://localhost:8080`). |
-| `iceServers` | `RTCIceServer[]` | `[{ urls: "stun:stun.l.google.com:19302" }]` | ICE server configuration passed to each `RTCPeerConnection`. At minimum a STUN server is needed for NAT traversal. |
-| `fileChunkSize` | `number` | `16384` (16 KB) | Size in bytes of each binary chunk sent over the file data channel. Must be a positive integer. |
+| `signalingUrl` | `string` | _(required)_ | WebSocket URL of the aves-node signaling server (e.g. `wss://signal.example.com`). |
+| `authToken` | `string` | `undefined` | Optional token sent in the initial `{ type: "auth", token }` signaling handshake. |
+| `iceServers` | `RTCIceServer[]` | `[{ urls: "stun:stun.l.google.com:19302" }]` | ICE server configuration passed to each `RTCPeerConnection`. Configure TURN in production. |
+| `rtcConfiguration` | `Omit<RTCConfiguration, "iceServers">` | `{}` | Extra `RTCConfiguration` options (e.g. `iceTransportPolicy`, `bundlePolicy`). |
+| `heartbeatIntervalMs` | `number` | `0` | Application-level WebSocket ping interval in ms (`0` disables client pings). |
+| `heartbeatTimeoutMs` | `number` | `10000` | Timeout waiting for `pong` before triggering reconnect. |
+| `iceDisconnectGraceMs` | `number` | `5000` | Grace window before closing a transiently `disconnected` peer (automatic ICE restart is attempted). |
+| `fileChunkSize` | `number` | `16384` (16 KiB) | Size in bytes of each binary chunk sent over the file channel (`1..262144`). |
+| `fileTransfer` | `FileTransferConfig` | `{}` | Backpressure watermarks, `maxReceiveFileSize`, `verifyChecksum`, timeouts, and `onIncomingTransfer` hook. |
+| `audio` | `AvesAudioConstraints` | `{}` | Default audio constraints applied when `startVoice()` is called. |
 | `video` | `AvesVideoConstraints` | `{}` | Default video constraints applied when `startVideo()` is called without explicit constraints. |
 | `reconnect.maxAttempts` | `number` | `5` | Maximum WebSocket reconnection attempts before giving up. |
-| `reconnect.delay` | `number` | `3000` | Base delay in milliseconds between reconnection attempts (exponential backoff is applied in SignalingClient). |
-| `reconnect.requestTimeoutMs` | `number` | `30000` | Timeout for correlated room requests (`createRoom`, `joinRoom`, `leaveRoom`) before the returned promise rejects with `SIGNALING_REQUEST_TIMEOUT`. |
+| `reconnect.delay` | `number` | `3000` | Base delay in milliseconds between reconnection attempts. |
+| `reconnect.maxDelay` | `number` | `30000` | Maximum backoff delay cap in milliseconds. |
+| `reconnect.backoffFactor` | `number` | `2` | Exponential backoff multiplier per attempt. |
+| `reconnect.jitter` | `boolean` | `true` | Apply ±20% jitter to prevent synchronized reconnect storms. |
+| `reconnect.requestTimeoutMs` | `number` | `30000` | Timeout for correlated room requests (`createRoom`, `joinRoom`, `leaveRoom`) before rejecting with `SIGNALING_REQUEST_TIMEOUT`. |
 | `debug` | `boolean` | `false` | Enable verbose internal logging for debugging. |
 
 #### `AvesVideoConstraints`
@@ -33,43 +43,43 @@ Creates a new AvesClient instance and establishes internal event wiring between 
 
 ## Room Lifecycle
 
-### `createRoom(): Promise<string>`
+### `createRoom(options?: CreateRoomOptions): Promise<string>`
 
 Creates a new room on the signaling server and returns its room ID.
 
 - If the WebSocket is not connected, this method connects first.
-- The client does **not** join the room automatically -- call `joinRoom()` separately (or use the overload that creates and joins).
+- Accepts optional `{ name?, maxCapacity?, password? }`.
+- The client does **not** join the room automatically -- call `joinRoom()` separately.
 
 **Returns:** `string` -- the room ID to share with other peers.
 
 **Errors:**
-- `AvesError` with code `ROOM_CREATE_FAILED` if the server rejects the request.
+- `AvesError` with code `ROOM_CREATE_FAILED`, `MAX_ROOMS_REACHED`, or `UNAUTHORIZED` if the server rejects the request.
 
 ---
 
-### `joinRoom(roomId, userName): Promise<Participant[]>`
-### `joinRoom(roomId, userId, userName): Promise<Participant[]>`
+### `joinRoom(roomId, userName, options?): Promise<Participant[]>`
+### `joinRoom(roomId, userId, userName, password?): Promise<Participant[]>`
 
-Joins an existing room. Two overloads are available:
+Joins an existing room. Two overload families are available:
 
-- **Without `userId`**: the server assigns a unique user ID.
-- **With `userId`**: requests a specific user ID (the server may reject it).
+- **`joinRoom(roomId, userName, { userId?, password? })`**: Recommended form; omits `userId` to let the server assign a canonical user ID.
+- **`joinRoom(roomId, userId, userName, password?)`**: Legacy positional overload requesting a specific `userId`.
 
-Once joined, the client automatically initiates WebRTC peer connections with existing participants where its user ID sorts lower than theirs (full-mesh topology -- each peer pair connects once).
+Once joined, the client automatically initiates WebRTC peer connections with existing participants where its user ID sorts lower than theirs (full-mesh topology with Perfect Negotiation polite/impolite roles).
 
 **Parameters:**
 
 | Param | Type | Description |
 |---|---|---|
 | `roomId` | `string` | The room ID from `createRoom()`. |
-| `userIdOrName` | `string` | Either a user ID (first overload) or a display name (second overload). |
-| `maybeUserName` | `string` | Display name when `userIdOrName` is treated as user ID. |
+| `userName` | `string` | Display name of the local participant. |
+| `options` | `JoinRoomOptions` | Optional `{ userId?: string; password?: string }`. |
 
-**Returns:** `Promise<Participant[]>` -- the list of participants already in the room (including yourself).
+**Returns:** `Promise<Participant[]>` -- the list of other participants already in the room (excluding yourself).
 
 **Errors:**
-- `AvesError` with code `ROOM_NOT_FOUND` if the room does not exist.
-- `AvesError` with code `ROOM_JOIN_FAILED` on other join failures.
+- `AvesError` with code `ROOM_NOT_FOUND`, `INVALID_PASSWORD`, `ROOM_FULL`, `UNAUTHORIZED`, or `ROOM_JOIN_FAILED`.
 
 ---
 
@@ -87,7 +97,30 @@ Leaves the current room. Closes all peer connections, clears participant state, 
 
 ## Messaging
 
-## Diagnostics
+### `sendMessage(message: AvesMessage): void`
+
+Broadcasts a JSON-serializable message over the `"data"` `RTCDataChannel` to all peers whose message channel is currently `"open"`.
+
+### `sendMessageToPeer(peerId: string, message: AvesMessage): void`
+
+Sends a JSON-serializable message to a specific peer. Throws `AvesError` with code `MESSAGE_CHANNEL_NOT_READY` or `MESSAGE_SERIALIZE_FAILED` if unavailable or invalid.
+
+---
+
+## Diagnostics & Quality
+
+### `getPeerStats(peerId: string): Promise<AvesPeerStats | null>`
+### `getAllPeerStats(): Promise<AvesPeerStats[]>`
+
+Reads `RTCPeerConnection.getStats()` and returns normalized RTT (`rttMs`), `bytesSent`, `bytesReceived`, `packetsLost`, and active `candidatePairType` (`host` | `srflx` | `prflx` | `relay` | `unknown`).
+
+### `updateIceServers(iceServers: RTCIceServer[]): void`
+
+Updates ICE/TURN server credentials dynamically for new and existing peer connections (calls `pc.setConfiguration()` when supported).
+
+### `restartPeerIce(peerId: string): Promise<void>`
+
+Triggers an explicit ICE restart offer for a specific peer.
 
 ### `getConnectionSnapshot(): AvesConnectionSnapshot`
 
