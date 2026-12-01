@@ -13,6 +13,7 @@ export { AvesError } from "./core/AvesError";
 export type { AvesErrorCode } from "./core/AvesError";
 export { EventEmitter } from "./core/EventEmitter";
 export { WebRTCManager } from "./core/WebRTCManager";
+export type { WebRTCManagerOptions } from "./core/WebRTCManager";
 export { SignalingClient } from "./core/SignalingClient";
 
 // Type definitions
@@ -22,7 +23,15 @@ export type {
   AvesClientConfig,
   AvesConnectionSnapshot,
   AvesPeerSnapshot,
+  AvesPeerStats,
+  CandidatePairType,
+  CreateRoomOptions,
+  JoinRoomOptions,
+  AvesAudioConstraints,
   AvesVideoConstraints,
+  ScreenShareOptions,
+  FileTransferConfig,
+  IncomingFileDecision,
   FileTransferOptions,
   FileTransferInfo,
   FileTransferProgress,

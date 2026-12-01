@@ -3,18 +3,23 @@ import { AvesError } from "./AvesError";
 import { WebRTCManager } from "./WebRTCManager";
 import { SignalingClient } from "./SignalingClient";
 import {
+  AvesAudioConstraints,
   AvesClientConfig,
   AvesConnectionSnapshot,
   AvesMessage,
   AvesPeerSnapshot,
+  AvesPeerStats,
   AvesVideoConstraints,
+  CreateRoomOptions,
   FileTransferInfo,
   FileTransferOptions,
   FileTransferProgress,
   FileTransferResult,
+  JoinRoomOptions,
   LocalAudioState,
   LocalVideoState,
   Participant,
+  ScreenShareOptions,
   ScreenShareState,
   WaitForPeerOptions,
 } from "../types/types";
@@ -25,14 +30,18 @@ function errorMessage(error: unknown): string {
 
 export type AvesClientEvents = {
   signalingStateChange: [state: string];
+  sessionRestored: [participants: Participant[]];
   error: [error: AvesError];
   userJoined: [user: Participant];
   userLeft: [userId: string];
   connectionStateChange: [peerId: string, state: RTCPeerConnectionState];
   dataChannelStateChange: [peerId: string, state: RTCDataChannelState];
+  fileChannelStateChange: [peerId: string, state: RTCDataChannelState];
   message: [peerId: string, message: AvesMessage];
   remoteAudioTrack: [peerId: string, stream: MediaStream, track: MediaStreamTrack];
   remoteVideoTrack: [peerId: string, stream: MediaStream, track: MediaStreamTrack];
+  remoteTrackEnded: [peerId: string, kind: "audio" | "video", track: MediaStreamTrack];
+  remoteTrackMuted: [peerId: string, kind: "audio" | "video", muted: boolean, track: MediaStreamTrack];
   localAudioStateChange: [state: LocalAudioState];
   localVideoStateChange: [state: LocalVideoState];
   screenShareStateChange: [state: ScreenShareState];
@@ -43,7 +52,7 @@ export type AvesClientEvents = {
 };
 
 /**
- * AvesClient - Main client class for WebRTC communication.
+ * AvesClient - Main browser WebRTC client for P2P rooms.
  */
 export class AvesClient extends EventEmitter<AvesClientEvents> {
   private config: Required<
@@ -52,6 +61,9 @@ export class AvesClient extends EventEmitter<AvesClientEvents> {
     reconnect: {
       maxAttempts: number;
       delay: number;
+      maxDelay: number;
+      backoffFactor: number;
+      jitter: boolean;
       requestTimeoutMs: number;
     };
   };
@@ -60,8 +72,10 @@ export class AvesClient extends EventEmitter<AvesClientEvents> {
   private currentRoomId: string | null = null;
   private currentUserId: string | null = null;
   private currentUserName: string | null = null;
+  private currentRoomPassword: string | undefined = undefined;
+  private currentReconnectToken: string | undefined = undefined;
   private participants: Map<string, Participant> = new Map();
-  private preparedPeers: Set<string> = new Set();
+  private preparedPeerConnections: WeakSet<RTCPeerConnection> = new WeakSet();
   private shouldRestoreSession = false;
 
   constructor(config: AvesClientConfig) {
@@ -69,6 +83,9 @@ export class AvesClient extends EventEmitter<AvesClientEvents> {
 
     const maxAttempts = config.reconnect?.maxAttempts ?? 5;
     const delay = config.reconnect?.delay ?? 3000;
+    const maxDelay = config.reconnect?.maxDelay ?? 30_000;
+    const backoffFactor = config.reconnect?.backoffFactor ?? 2;
+    const jitter = config.reconnect?.jitter ?? true;
     const requestTimeoutMs = config.reconnect?.requestTimeoutMs ?? 30_000;
 
     this.config = {
@@ -80,23 +97,45 @@ export class AvesClient extends EventEmitter<AvesClientEvents> {
       reconnect: {
         maxAttempts,
         delay,
+        maxDelay,
+        backoffFactor,
+        jitter,
         requestTimeoutMs,
       },
       debug: config.debug ?? false,
     };
 
-    this.webrtcManager = new WebRTCManager(
-      this.config.iceServers,
-      this.config.fileChunkSize,
-      config.video,
-    );
+    this.webrtcManager = new WebRTCManager({
+      iceServers: this.config.iceServers,
+      rtcConfiguration: config.rtcConfiguration,
+      fileChunkSize: this.config.fileChunkSize,
+      fileTransfer: config.fileTransfer,
+      videoConstraints: config.video,
+      audioConstraints: config.audio,
+      iceDisconnectGraceMs: config.iceDisconnectGraceMs,
+    });
+
     this.signalingClient = new SignalingClient({
       maxAttempts,
       delay,
+      maxDelay,
+      backoffFactor,
+      jitter,
       requestTimeoutMs,
+      authToken: config.authToken,
+      heartbeatIntervalMs: config.heartbeatIntervalMs,
+      heartbeatTimeoutMs: config.heartbeatTimeoutMs,
     });
 
     this.setupEventHandlers();
+  }
+
+  private isPoliteForPeer(peerId: string): boolean {
+    if (!this.currentUserId) {
+      return true;
+    }
+    // Initiator (lower lexicographical ID) is impolite; receiver is polite.
+    return this.currentUserId > peerId;
   }
 
   private setupEventHandlers(): void {
@@ -133,7 +172,6 @@ export class AvesClient extends EventEmitter<AvesClientEvents> {
 
     this.signalingClient.on("userLeft", (userId: string) => {
       this.participants.delete(userId);
-      this.preparedPeers.delete(userId);
       this.webrtcManager.closePeerConnection(userId);
       this.emit("userLeft", userId);
     });
@@ -143,15 +181,25 @@ export class AvesClient extends EventEmitter<AvesClientEvents> {
       async (fromId: string, offer: RTCSessionDescriptionInit) => {
         try {
           this.preparePeerConnection(fromId);
-          const answer = await this.webrtcManager.createAnswer(fromId, offer);
+          const answer = await this.webrtcManager.handleRemoteOffer(
+            fromId,
+            offer,
+          );
 
-          if (this.currentUserId) {
+          if (answer && this.currentUserId) {
             this.signalingClient.sendAnswer(fromId, this.currentUserId, answer);
           }
         } catch (error) {
           this.emit(
             "error",
-            new AvesError({ message: `Failed to handle offer from ${fromId}: ${errorMessage(error)}`, code: "SERVER_ERROR", stage: "signaling", retryable: true, peerId: fromId }),
+            new AvesError({
+              message: `Failed to handle offer from ${fromId}: ${errorMessage(error)}`,
+              code: "WEBRTC_NEGOTIATION_FAILED",
+              stage: "signaling",
+              retryable: true,
+              peerId: fromId,
+              cause: error,
+            }),
           );
         }
       },
@@ -165,7 +213,14 @@ export class AvesClient extends EventEmitter<AvesClientEvents> {
         } catch (error) {
           this.emit(
             "error",
-            new AvesError({ message: `Failed to handle answer from ${fromId}: ${errorMessage(error)}`, code: "SERVER_ERROR", stage: "signaling", retryable: true, peerId: fromId }),
+            new AvesError({
+              message: `Failed to handle answer from ${fromId}: ${errorMessage(error)}`,
+              code: "WEBRTC_NEGOTIATION_FAILED",
+              stage: "signaling",
+              retryable: true,
+              peerId: fromId,
+              cause: error,
+            }),
           );
         }
       },
@@ -179,11 +234,24 @@ export class AvesClient extends EventEmitter<AvesClientEvents> {
         } catch (error) {
           this.emit(
             "error",
-            new AvesError({ message: `Failed to add ICE candidate from ${fromId}: ${errorMessage(error)}`, code: "WEBRTC_ICE_FAILED", stage: "transport", retryable: true, peerId: fromId }),
+            new AvesError({
+              message: `Failed to add ICE candidate from ${fromId}: ${errorMessage(error)}`,
+              code: "WEBRTC_ICE_FAILED",
+              stage: "transport",
+              retryable: true,
+              peerId: fromId,
+              cause: error,
+            }),
           );
         }
       },
     );
+
+    this.webrtcManager.onNegotiationOffer((peerId, offer) => {
+      if (this.currentUserId) {
+        this.signalingClient.sendOffer(peerId, this.currentUserId, offer);
+      }
+    });
 
     this.webrtcManager.onMessage((peerId: string, message: AvesMessage) => {
       this.emit("message", peerId, message);
@@ -237,62 +305,119 @@ export class AvesClient extends EventEmitter<AvesClientEvents> {
       this.emit("screenShareStateChange", state);
     });
 
+    this.webrtcManager.onRemoteTrackEnded((peerId, kind, track) => {
+      this.emit("remoteTrackEnded", peerId, kind, track);
+    });
+
+    this.webrtcManager.onRemoteTrackMuted((peerId, kind, muted, track) => {
+      this.emit("remoteTrackMuted", peerId, kind, muted, track);
+    });
+
     this.webrtcManager.onError((err: AvesError) => {
       this.emit("error", err);
     });
   }
 
   private async restoreRoomSession(): Promise<void> {
-    if (!this.currentRoomId || !this.currentUserId || !this.currentUserName) {
+    const roomId = this.currentRoomId;
+    const userId = this.currentUserId;
+    const userName = this.currentUserName;
+    const password = this.currentRoomPassword;
+    const reconnectToken = this.currentReconnectToken;
+
+    if (!roomId || !userId || !userName) {
       return;
     }
 
     try {
-      this.webrtcManager.closeAllPeerConnections();
-      this.participants.clear();
-      this.preparedPeers.clear();
+      // Preserve healthy P2P connections across transient signaling blips instead
+      // of tearing them all down (which causes deadlocks with server grace restore
+      // and O(N^2) offer/ICE storms).
+      const joinResult =
+        reconnectToken !== undefined
+          ? await this.signalingClient.joinRoom(roomId, userName, {
+              userId,
+              ...(password !== undefined ? { password } : {}),
+              reconnectToken,
+            })
+          : password !== undefined
+            ? await this.signalingClient.joinRoom(roomId, userId, userName, password)
+            : await this.signalingClient.joinRoom(roomId, userId, userName);
 
-      const joinResult = await this.signalingClient.joinRoom(
-        this.currentRoomId,
-        this.currentUserId,
-        this.currentUserName,
-      );
       this.currentUserId = joinResult.userId;
+      if (joinResult.reconnectToken !== undefined) {
+        this.currentReconnectToken = joinResult.reconnectToken;
+      }
       const participants = joinResult.participants;
+      const nextParticipantIds = new Set(participants.map((p) => p.id));
+
+      // Close peers that left the room while signaling was disconnected.
+      for (const activePeerId of this.webrtcManager.getActivePeers()) {
+        if (!nextParticipantIds.has(activePeerId)) {
+          this.webrtcManager.closePeerConnection(activePeerId);
+        }
+      }
 
       this.participants.clear();
       participants.forEach((participant) =>
         this.participants.set(participant.id, participant),
       );
 
+      this.emit("sessionRestored", participants);
+
+      // Re-initiate only for peers whose PeerConnection is missing, failed, or closed.
       for (const participant of participants) {
         if (
-          participant.id !== this.currentUserId &&
-          this.currentUserId < participant.id
+          participant.id === this.currentUserId ||
+          !(this.currentUserId < participant.id)
         ) {
-          await this.initiateConnection(participant.id);
+          continue;
         }
+        const existingState = this.webrtcManager.getConnectionState(participant.id);
+        if (
+          existingState === "connected" ||
+          existingState === "connecting" ||
+          existingState === "new"
+        ) {
+          continue;
+        }
+        if (existingState === "disconnected" || existingState === "failed") {
+          this.webrtcManager.closePeerConnection(participant.id);
+        }
+        await this.initiateConnection(participant.id);
       }
     } catch (error) {
+      this.webrtcManager.closeAllPeerConnections();
       this.currentRoomId = null;
       this.currentUserId = null;
       this.currentUserName = null;
+      this.currentRoomPassword = undefined;
+      this.currentReconnectToken = undefined;
       this.participants.clear();
-      this.preparedPeers.clear();
       this.emit(
         "error",
-        new AvesError({ message: `Failed to restore room session: ${errorMessage(error)}`, code: "SERVER_ERROR", stage: "room", retryable: true, roomId: this.currentRoomId ?? undefined }),
+        new AvesError({
+          message: `Failed to restore room session: ${errorMessage(error)}`,
+          code: error instanceof AvesError ? error.code : "ROOM_JOIN_FAILED",
+          stage: "room",
+          retryable: true,
+          roomId,
+          cause: error,
+        }),
       );
     }
   }
 
   private preparePeerConnection(peerId: string): RTCPeerConnection {
-    const pc = this.webrtcManager.createPeerConnection(peerId);
+    const polite = this.isPoliteForPeer(peerId);
+    const pc = this.webrtcManager.createPeerConnection(peerId, { polite });
 
-    if (this.preparedPeers.has(peerId)) {
+    // Key by RTCPeerConnection instance so a recreated PC after close/expiry
+    // always receives fresh ICE and state callbacks.
+    if (this.preparedPeerConnections.has(pc)) {
       return pc;
     }
-    this.preparedPeers.add(peerId);
+    this.preparedPeerConnections.add(pc);
 
     this.webrtcManager.onIceCandidate(peerId, (candidate) => {
       if (this.currentUserId) {
@@ -305,18 +430,15 @@ export class AvesClient extends EventEmitter<AvesClientEvents> {
     });
 
     this.webrtcManager.onConnectionStateChange(peerId, (state) => {
-      if (
-        state === "failed" ||
-        state === "disconnected" ||
-        state === "closed"
-      ) {
-        this.preparedPeers.delete(peerId);
-      }
       this.emit("connectionStateChange", peerId, state);
     });
 
     this.webrtcManager.onDataChannelStateChange(peerId, (state) => {
       this.emit("dataChannelStateChange", peerId, state);
+    });
+
+    this.webrtcManager.onFileChannelStateChange(peerId, (state) => {
+      this.emit("fileChannelStateChange", peerId, state);
     });
 
     return pc;
@@ -333,51 +455,112 @@ export class AvesClient extends EventEmitter<AvesClientEvents> {
     } catch (error) {
       this.emit(
         "error",
-        new AvesError({ message: `Failed to initiate connection with ${peerId}: ${errorMessage(error)}`, code: "WEBRTC_CONNECTION_FAILED", stage: "transport", retryable: true, peerId }),
+        new AvesError({
+          message: `Failed to initiate connection with ${peerId}: ${errorMessage(error)}`,
+          code: "WEBRTC_CONNECTION_FAILED",
+          stage: "transport",
+          retryable: true,
+          peerId,
+          cause: error,
+        }),
       );
     }
   }
 
-  async createRoom(): Promise<string> {
+  /**
+   * Update authentication token for subsequent signaling connections.
+   */
+  setAuthToken(token?: string): void {
+    this.signalingClient.setAuthToken(token);
+  }
+
+  /**
+   * Update ICE/TURN servers dynamically (e.g. rotating time-limited TURN credentials).
+   */
+  updateIceServers(iceServers: RTCIceServer[]): void {
+    this.config.iceServers = [...iceServers];
+    this.webrtcManager.updateIceServers(iceServers);
+  }
+
+  /**
+   * Create a new room with optional name, capacity, and password.
+   */
+  async createRoom(options?: CreateRoomOptions): Promise<string> {
     if (!this.signalingClient.isConnected()) {
       await this.signalingClient.connect(this.config.signalingUrl);
     }
 
-    const roomId = await this.signalingClient.createRoom();
+    const roomId = await this.signalingClient.createRoom(options);
     this.currentRoomId = roomId;
     return roomId;
   }
 
-  async joinRoom(roomId: string, userName: string): Promise<Participant[]>;
+  async joinRoom(
+    roomId: string,
+    userName: string,
+    options?: JoinRoomOptions,
+  ): Promise<Participant[]>;
   async joinRoom(
     roomId: string,
     userId: string,
     userName: string,
+    password?: string,
   ): Promise<Participant[]>;
   async joinRoom(
     roomId: string,
     userIdOrName: string,
-    maybeUserName?: string,
+    maybeUserNameOrOptions?: string | JoinRoomOptions,
+    maybePassword?: string,
   ): Promise<Participant[]> {
     if (!this.signalingClient.isConnected()) {
       await this.signalingClient.connect(this.config.signalingUrl);
     }
 
-    const requestedUserId = maybeUserName ? userIdOrName : null;
-    const userName = maybeUserName ?? userIdOrName;
+    let requestedUserId: string | null = null;
+    let userName: string;
+    let password: string | undefined;
 
-    this.currentUserId = requestedUserId;
-    this.currentRoomId = roomId;
-    this.currentUserName = userName;
+    if (typeof maybeUserNameOrOptions === "string") {
+      requestedUserId = userIdOrName;
+      userName = maybeUserNameOrOptions;
+      password = maybePassword;
+    } else if (
+      maybeUserNameOrOptions &&
+      typeof maybeUserNameOrOptions === "object"
+    ) {
+      userName = userIdOrName;
+      requestedUserId = maybeUserNameOrOptions.userId ?? null;
+      password = maybeUserNameOrOptions.password;
+    } else {
+      userName = userIdOrName;
+    }
 
+    // Commit session state only AFTER signaling join succeeds so failed joins
+    // (wrong password, room full) never pollute credentials or trigger stale restores.
     const joinResult = requestedUserId
-      ? await this.signalingClient.joinRoom(roomId, requestedUserId, userName)
-      : await this.signalingClient.joinRoom(roomId, userName);
+      ? password !== undefined
+        ? await this.signalingClient.joinRoom(
+            roomId,
+            requestedUserId,
+            userName,
+            password,
+          )
+        : await this.signalingClient.joinRoom(roomId, requestedUserId, userName)
+      : password !== undefined
+        ? await this.signalingClient.joinRoom(roomId, userName, { password })
+        : await this.signalingClient.joinRoom(roomId, userName);
+
     const participants = joinResult.participants;
+    this.currentRoomId = roomId;
     this.currentUserId = joinResult.userId;
+    this.currentUserName = userName;
+    this.currentRoomPassword = password;
+    this.currentReconnectToken = joinResult.reconnectToken;
 
     this.participants.clear();
-    participants.forEach((participant) => this.participants.set(participant.id, participant));
+    participants.forEach((participant) =>
+      this.participants.set(participant.id, participant),
+    );
 
     for (const participant of participants) {
       if (
@@ -393,16 +576,21 @@ export class AvesClient extends EventEmitter<AvesClientEvents> {
   }
 
   async leaveRoom(): Promise<void> {
-    if (this.currentUserId) {
-      await this.signalingClient.leaveRoom(this.currentUserId);
+    const userId = this.currentUserId;
+    try {
+      if (userId && this.signalingClient.isConnected()) {
+        await this.signalingClient.leaveRoom(userId);
+      }
+    } finally {
+      this.webrtcManager.closeAll();
+      this.participants.clear();
+      this.currentRoomId = null;
+      this.currentUserId = null;
+      this.currentUserName = null;
+      this.currentRoomPassword = undefined;
+      this.currentReconnectToken = undefined;
+      this.shouldRestoreSession = false;
     }
-    this.webrtcManager.closeAll();
-    this.participants.clear();
-    this.preparedPeers.clear();
-    this.currentRoomId = null;
-    this.currentUserId = null;
-    this.currentUserName = null;
-    this.shouldRestoreSession = false;
   }
 
   sendMessage(message: AvesMessage): void {
@@ -420,8 +608,16 @@ export class AvesClient extends EventEmitter<AvesClientEvents> {
     return this.webrtcManager.sendFile(blob, options);
   }
 
-  async startVoice(): Promise<MediaStream> {
-    return this.webrtcManager.startVoice();
+  cancelFileTransfer(peerId: string, transferId?: string): boolean {
+    return this.webrtcManager.cancelFileTransfer(peerId, transferId);
+  }
+
+  async startVoice(constraints?: AvesAudioConstraints): Promise<MediaStream> {
+    return this.webrtcManager.startVoice(constraints);
+  }
+
+  async switchAudioDevice(deviceId: string): Promise<MediaStream> {
+    return this.webrtcManager.switchAudioDevice(deviceId);
   }
 
   stopVoice(): void {
@@ -446,6 +642,10 @@ export class AvesClient extends EventEmitter<AvesClientEvents> {
     return this.webrtcManager.startVideo(constraints);
   }
 
+  async switchVideoDevice(deviceId: string): Promise<MediaStream> {
+    return this.webrtcManager.switchVideoDevice(deviceId);
+  }
+
   stopVideo(): void {
     this.webrtcManager.stopVideo();
   }
@@ -464,8 +664,8 @@ export class AvesClient extends EventEmitter<AvesClientEvents> {
 
   // --- Screen Share ---
 
-  async startScreenShare(): Promise<MediaStream> {
-    return this.webrtcManager.startScreenShare();
+  async startScreenShare(options?: ScreenShareOptions): Promise<MediaStream> {
+    return this.webrtcManager.startScreenShare(options);
   }
 
   stopScreenShare(): void {
@@ -476,8 +676,22 @@ export class AvesClient extends EventEmitter<AvesClientEvents> {
     return this.webrtcManager.getScreenShareState();
   }
 
+  // --- Diagnostics & Quality ---
+
   getConnectionState(peerId: string): RTCPeerConnectionState {
     return this.webrtcManager.getConnectionState(peerId);
+  }
+
+  async getPeerStats(peerId: string): Promise<AvesPeerStats | null> {
+    return this.webrtcManager.getPeerStats(peerId);
+  }
+
+  async getAllPeerStats(): Promise<AvesPeerStats[]> {
+    return this.webrtcManager.getAllPeerStats();
+  }
+
+  async restartPeerIce(peerId: string): Promise<void> {
+    await this.webrtcManager.restartIce(peerId);
   }
 
   getConnectionSnapshot(): AvesConnectionSnapshot {
@@ -518,7 +732,8 @@ export class AvesClient extends EventEmitter<AvesClientEvents> {
 
     const isReady = () => {
       const messageReady = this.webrtcManager.isDataChannelReady(peerId);
-      const fileReady = !options.requireFileChannel ||
+      const fileReady =
+        !options.requireFileChannel ||
         this.webrtcManager.isFileChannelReady(peerId);
       return messageReady && fileReady;
     };
@@ -531,12 +746,30 @@ export class AvesClient extends EventEmitter<AvesClientEvents> {
       let timeoutId: ReturnType<typeof setTimeout> | null = null;
 
       const cleanup = () => {
-        this.off("dataChannelStateChange", handleDataChannelStateChange);
+        this.off("dataChannelStateChange", handleChannelStateChange);
+        this.off("fileChannelStateChange", handleChannelStateChange);
         this.off("connectionStateChange", handleConnectionStateChange);
+        this.off("userLeft", handleUserLeft);
         if (timeoutId) {
           clearTimeout(timeoutId);
           timeoutId = null;
         }
+      };
+
+      const handleUserLeft = (leftUserId: string) => {
+        if (leftUserId !== peerId) {
+          return;
+        }
+        cleanup();
+        reject(
+          new AvesError({
+            message: `Peer ${peerId} left the room`,
+            code: "WEBRTC_CONNECTION_FAILED",
+            stage: "transport",
+            retryable: false,
+            peerId,
+          }),
+        );
       };
 
       const resolveIfReady = () => {
@@ -547,7 +780,7 @@ export class AvesClient extends EventEmitter<AvesClientEvents> {
         resolve(getSnapshot());
       };
 
-      const handleDataChannelStateChange = (changedPeerId: string) => {
+      const handleChannelStateChange = (changedPeerId: string) => {
         if (changedPeerId === peerId) {
           resolveIfReady();
         }
@@ -578,8 +811,10 @@ export class AvesClient extends EventEmitter<AvesClientEvents> {
         resolveIfReady();
       };
 
-      this.on("dataChannelStateChange", handleDataChannelStateChange);
+      this.on("dataChannelStateChange", handleChannelStateChange);
+      this.on("fileChannelStateChange", handleChannelStateChange);
       this.on("connectionStateChange", handleConnectionStateChange);
+      this.on("userLeft", handleUserLeft);
 
       timeoutId = setTimeout(() => {
         cleanup();
@@ -593,6 +828,7 @@ export class AvesClient extends EventEmitter<AvesClientEvents> {
           }),
         );
       }, timeoutMs);
+      (timeoutId as { unref?: () => void }).unref?.();
 
       resolveIfReady();
     });
@@ -613,9 +849,14 @@ export class AvesClient extends EventEmitter<AvesClientEvents> {
       peerId,
       participant,
       connectionState: this.webrtcManager.getConnectionState(peerId),
+      iceConnectionState: this.webrtcManager.getIceConnectionState(peerId),
+      signalingState: this.webrtcManager.getSignalingState(peerId),
       dataChannelState: messageChannelReady
         ? "open"
         : this.webrtcManager.getDataChannelState(peerId),
+      fileChannelState: fileChannelReady
+        ? "open"
+        : this.webrtcManager.getFileChannelState(peerId),
       messageChannelReady,
       fileChannelReady,
     };
@@ -633,9 +874,10 @@ export class AvesClient extends EventEmitter<AvesClientEvents> {
     this.currentRoomId = null;
     this.currentUserId = null;
     this.currentUserName = null;
+    this.currentRoomPassword = undefined;
+    this.currentReconnectToken = undefined;
     this.shouldRestoreSession = false;
     this.participants.clear();
-    this.preparedPeers.clear();
     this.signalingClient.disconnect();
     this.webrtcManager.destroy();
     this.removeAllListeners();

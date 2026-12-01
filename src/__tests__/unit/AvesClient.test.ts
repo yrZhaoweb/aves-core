@@ -667,21 +667,21 @@ describe("AvesClient Unit Tests", () => {
 
       const snapshot = client.getConnectionSnapshot();
 
-      expect(snapshot).toEqual({
+      expect(snapshot).toMatchObject({
         roomId: "room123",
         currentUserId: "user-current",
         signalingConnected: false,
         participantCount: 1,
         participants: [{ id: "user1", name: "Alice" }],
         peers: [
-          {
+          expect.objectContaining({
             peerId: "user1",
             participant: { id: "user1", name: "Alice" },
             connectionState: "connected",
             dataChannelState: "open",
             messageChannelReady: true,
             fileChannelReady: false,
-          },
+          }),
         ],
       });
     });
@@ -1015,16 +1015,17 @@ describe("AvesClient Unit Tests", () => {
       expect(stateChangeListener).toHaveBeenCalledWith("user1", "open");
     });
 
-    it("should clear prepared peer state when a peer connection disconnects", () => {
+    it("should bind fresh callbacks when a peer connection is recreated after closing", () => {
       const webrtcManager = (client as any).webrtcManager;
 
-      (client as any).preparePeerConnection("user1");
-      expect((client as any).preparedPeers.has("user1")).toBe(true);
+      const pc1 = (client as any).preparePeerConnection("user1");
+      expect((client as any).preparedPeerConnections.has(pc1)).toBe(true);
 
-      const callbacks = (webrtcManager as any).connectionStateCallbacks.get("user1");
-      callbacks.forEach((callback: Function) => callback("disconnected"));
-
-      expect((client as any).preparedPeers.has("user1")).toBe(false);
+      // Closing peer1 and recreating a new RTCPeerConnection must bind callbacks again
+      webrtcManager.closePeerConnection("user1");
+      const pc2 = (client as any).preparePeerConnection("user1");
+      expect(pc2).not.toBe(pc1);
+      expect((client as any).preparedPeerConnections.has(pc2)).toBe(true);
     });
 
     it("should rejoin the room after signaling reconnects", async () => {

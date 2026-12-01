@@ -305,7 +305,7 @@ describe("WebRTCManager Unit Tests", () => {
       ).resolves.not.toThrow();
     });
 
-    it("should throw error when adding ICE candidate for non-existent peer", async () => {
+    it("should buffer early ICE candidates when peer or remoteDescription is not ready", async () => {
       const candidate: RTCIceCandidateInit = {
         candidate: "candidate:1 1 UDP 2130706431 192.168.1.1 54321 typ host",
         sdpMid: "0",
@@ -313,8 +313,17 @@ describe("WebRTCManager Unit Tests", () => {
       };
 
       await expect(
-        manager.addIceCandidate("nonexistent", candidate)
-      ).rejects.toThrow("No peer connection found for nonexistent");
+        manager.addIceCandidate("peer-early", candidate),
+      ).resolves.toBeUndefined();
+
+      const pc = manager.createPeerConnection("peer-early") as any;
+      const addSpy = jest.spyOn(pc, "addIceCandidate");
+      await manager.createAnswer("peer-early", {
+        type: "offer",
+        sdp: "mock-offer",
+      });
+
+      expect(addSpy).toHaveBeenCalledTimes(1);
     });
 
     it("should register ICE candidate callback", () => {
@@ -954,15 +963,23 @@ describe("WebRTCManager Unit Tests", () => {
       expect(manager.getActivePeers()).not.toContain(peerId);
     });
 
-    it("should auto-cleanup on connection disconnected", () => {
-      const peerId = "peer1";
-      const pc = manager.createPeerConnection(peerId) as any;
+    it("should keep transiently disconnected peer during grace window and cleanup after expiry", () => {
+      jest.useFakeTimers();
+      try {
+        const peerId = "peer1";
+        const pc = manager.createPeerConnection(peerId) as any;
 
-      // Simulate connection disconnected
-      pc.connectionState = "disconnected";
-      pc.onconnectionstatechange();
+        // Transient disconnect should NOT immediately destroy the peer connection
+        pc.connectionState = "disconnected";
+        pc.onconnectionstatechange();
+        expect(manager.getActivePeers()).toContain(peerId);
 
-      expect(manager.getActivePeers()).not.toContain(peerId);
+        // After grace window expires while still disconnected, peer is cleaned up
+        jest.advanceTimersByTime(5000);
+        expect(manager.getActivePeers()).not.toContain(peerId);
+      } finally {
+        jest.useRealTimers();
+      }
     });
 
     it("should clean up callbacks when closing peer connection", () => {

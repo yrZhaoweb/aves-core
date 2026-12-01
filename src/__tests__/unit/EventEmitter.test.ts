@@ -345,7 +345,7 @@ describe("EventEmitter Unit Tests", () => {
       expect(listener).toHaveBeenCalledTimes(1);
     });
 
-    it("should handle listeners that throw errors", () => {
+    it("should isolate listeners that throw errors so subsequent listeners still run", () => {
       const errorListener = jest.fn(() => {
         throw new Error("Listener error");
       });
@@ -354,15 +354,12 @@ describe("EventEmitter Unit Tests", () => {
       emitter.on("test", errorListener);
       emitter.on("test", normalListener);
 
-      // The error should propagate, but we can test that it happens
       expect(() => {
         emitter.emit("test");
-      }).toThrow("Listener error");
+      }).not.toThrow();
 
-      // First listener was called
       expect(errorListener).toHaveBeenCalledTimes(1);
-      // Second listener should not be called due to error
-      expect(normalListener).not.toHaveBeenCalled();
+      expect(normalListener).toHaveBeenCalledTimes(1);
     });
 
     it("should handle listeners that modify the emitter during emit", () => {
