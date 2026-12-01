@@ -45,6 +45,7 @@ function installNavigator(mediaDevices: Record<string, unknown>): void {
   Object.defineProperty(global, "navigator", {
     value: { mediaDevices },
     configurable: true,
+    writable: true,
   });
 }
 

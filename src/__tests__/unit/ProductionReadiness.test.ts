@@ -249,6 +249,7 @@ describe("Production readiness & P0 regression coverage", () => {
     Object.defineProperty(global, "navigator", {
       value: originalNavigator,
       configurable: true,
+      writable: true,
     });
   });
 
@@ -446,6 +447,7 @@ describe("Production readiness & P0 regression coverage", () => {
       Object.defineProperty(global, "navigator", {
         value: { mediaDevices: { getUserMedia, getDisplayMedia } },
         configurable: true,
+        writable: true,
       });
 
       const manager = new WebRTCManager({
@@ -1101,7 +1103,6 @@ describe("Production readiness & P0 regression coverage", () => {
     });
 
     it("restores newly switched camera track after stopScreenShare and forwards remoteTrackMuted", async () => {
-      const origMedia = navigator.mediaDevices;
       let camCounter = 0;
       const makeTrack = (kind: "audio" | "video"): MediaStreamTrack =>
         ({
@@ -1117,59 +1118,55 @@ describe("Production readiness & P0 regression coverage", () => {
           onunmute: null,
         }) as unknown as MediaStreamTrack;
 
-      Object.defineProperty(navigator, "mediaDevices", {
+      Object.defineProperty(global, "navigator", {
         configurable: true,
+        writable: true,
         value: {
-          getUserMedia: jest.fn(async () => {
-            const t = makeTrack("video");
-            return { getTracks: () => [t], getVideoTracks: () => [t], getAudioTracks: () => [] };
-          }),
-          getDisplayMedia: jest.fn(async () => {
-            const vt = makeTrack("video");
-            const at = makeTrack("audio");
-            return { getTracks: () => [vt, at], getVideoTracks: () => [vt], getAudioTracks: () => [at] };
-          }),
+          mediaDevices: {
+            getUserMedia: jest.fn(async () => {
+              const t = makeTrack("video");
+              return { getTracks: () => [t], getVideoTracks: () => [t], getAudioTracks: () => [] };
+            }),
+            getDisplayMedia: jest.fn(async () => {
+              const vt = makeTrack("video");
+              const at = makeTrack("audio");
+              return { getTracks: () => [vt, at], getVideoTracks: () => [vt], getAudioTracks: () => [at] };
+            }),
+          },
         },
       });
 
-      try {
-        const manager = new WebRTCManager({ iceServers: [] });
-        const pc = manager.createPeerConnection("peer-m") as unknown as RichMockPeerConnection;
-        await manager.createOffer("peer-m");
+      const manager = new WebRTCManager({ iceServers: [] });
+      const pc = manager.createPeerConnection("peer-m") as unknown as RichMockPeerConnection;
+      await manager.createOffer("peer-m");
 
-        const mutedEvents: Array<[string, string, boolean]> = [];
-        manager.onRemoteTrackMuted((p, k, m) => mutedEvents.push([p, k, m]));
+      const mutedEvents: Array<[string, string, boolean]> = [];
+      manager.onRemoteTrackMuted((p, k, m) => mutedEvents.push([p, k, m]));
 
-        // Simulate remote video track mute/unmute
-        const remoteVideo = makeTrack("video");
-        pc.ontrack?.({
-          track: remoteVideo,
-          streams: [{ getVideoTracks: () => [remoteVideo], getTracks: () => [remoteVideo], addTrack: jest.fn(), removeTrack: jest.fn() }],
-        } as unknown as RTCTrackEvent);
-        (remoteVideo.onmute as (() => void) | null)?.();
-        (remoteVideo.onunmute as (() => void) | null)?.();
-        expect(mutedEvents).toEqual([
-          ["peer-m", "video", true],
-          ["peer-m", "video", false],
-        ]);
+      // Simulate remote video track mute/unmute
+      const remoteVideo = makeTrack("video");
+      pc.ontrack?.({
+        track: remoteVideo,
+        streams: [{ getVideoTracks: () => [remoteVideo], getTracks: () => [remoteVideo], addTrack: jest.fn(), removeTrack: jest.fn() }],
+      } as unknown as RTCTrackEvent);
+      (remoteVideo.onmute as (() => void) | null)?.();
+      (remoteVideo.onunmute as (() => void) | null)?.();
+      expect(mutedEvents).toEqual([
+        ["peer-m", "video", true],
+        ["peer-m", "video", false],
+      ]);
 
-        // Start camera C1 -> start screen share (with audio) -> switch camera to C2 -> stop screen share
-        await manager.startVideo();
-        await manager.startScreenShare({ audio: true });
-        await manager.switchVideoDevice("cam-2");
-        manager.stopScreenShare();
+      // Start camera C1 -> start screen share (with audio) -> switch camera to C2 -> stop screen share
+      await manager.startVideo();
+      await manager.startScreenShare({ audio: true });
+      await manager.switchVideoDevice("cam-2");
+      manager.stopScreenShare();
 
-        // Video sender must now hold live C2 track, NOT null or dead C1!
-        const videoSender = (manager as unknown as { mediaTracks: { videoSenders: Map<string, RTCRtpSender | null> } }).mediaTracks.videoSenders.get("peer-m") as unknown as { replaceTrack: jest.Mock };
-        const lastReplaced = videoSender.replaceTrack.mock.calls.at(-1)?.[0] as MediaStreamTrack | null;
-        expect(lastReplaced).not.toBeNull();
-        expect(lastReplaced?.readyState).toBe("live");
-      } finally {
-        Object.defineProperty(navigator, "mediaDevices", {
-          configurable: true,
-          value: origMedia,
-        });
-      }
+      // Video sender must now hold live C2 track, NOT null or dead C1!
+      const videoSender = (manager as unknown as { mediaTracks: { videoSenders: Map<string, RTCRtpSender | null> } }).mediaTracks.videoSenders.get("peer-m") as unknown as { replaceTrack: jest.Mock };
+      const lastReplaced = videoSender.replaceTrack.mock.calls.at(-1)?.[0] as MediaStreamTrack | null;
+      expect(lastReplaced).not.toBeNull();
+      expect(lastReplaced?.readyState).toBe("live");
     });
 
     it("stops automatic reconnect on WebSocket close code 1008 and preserves healthy P2P across restoreRoomSession", async () => {

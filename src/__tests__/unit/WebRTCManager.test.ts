@@ -639,6 +639,7 @@ describe("WebRTCManager Unit Tests", () => {
       Object.defineProperty(global, "navigator", {
         value: { mediaDevices },
         configurable: true,
+        writable: true,
       });
     }
 
@@ -646,6 +647,7 @@ describe("WebRTCManager Unit Tests", () => {
       Object.defineProperty(global, "navigator", {
         value: originalNavigator,
         configurable: true,
+        writable: true,
       });
     });
 
@@ -690,6 +692,7 @@ describe("WebRTCManager Unit Tests", () => {
       Object.defineProperty(global, "navigator", {
         value: {},
         configurable: true,
+        writable: true,
       });
       await expect(manager.startVoice()).rejects.toMatchObject({
         code: "MEDIA_NOT_AVAILABLE",
@@ -751,6 +754,7 @@ describe("WebRTCManager Unit Tests", () => {
       Object.defineProperty(global, "navigator", {
         value: {},
         configurable: true,
+        writable: true,
       });
       await expect(manager.startVideo()).rejects.toMatchObject({
         code: "MEDIA_NOT_AVAILABLE",
@@ -810,6 +814,7 @@ describe("WebRTCManager Unit Tests", () => {
       Object.defineProperty(global, "navigator", {
         value: {},
         configurable: true,
+        writable: true,
       });
       await expect(manager.startScreenShare()).rejects.toMatchObject({
         code: "MEDIA_NOT_AVAILABLE",
