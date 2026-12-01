@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [18, 20, 22]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run tests with 80% coverage gate
+        run: npm run test:coverage -- --runInBand
+
+      - name: Build CJS, ESM, and declarations
+        run: npm run build
+
+      - name: Verify CJS and ESM entry points
+        run: |
+          node -e "const m = require('./dist/index.js'); if (typeof m.AvesClient !== 'function') process.exit(1);"
+          node --input-type=module -e "import { AvesClient, WebRTCManager, AvesError } from './dist/esm/index.js'; if (typeof AvesClient !== 'function' || typeof WebRTCManager !== 'function' || typeof AvesError !== 'function') process.exit(1);"
+
+      - name: Verify npm package tarball
+        run: npm pack --dry-run
